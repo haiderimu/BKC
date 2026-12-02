@@ -163,6 +163,10 @@ details.hist .body{padding:0 14px 14px;display:grid;gap:12px}
 .regs .r.me{background:var(--court);color:var(--on-court)}
 .regs .r.wait{background:var(--surface2);color:var(--muted)}
 .regs .r i{font-style:normal;font-size:11px;font-weight:700;opacity:.7}
+.paybox{background:var(--surface2);border-radius:12px;padding:12px 14px;margin:0 0 10px}
+.paybox .late{color:#c0392b;font-weight:700}
+.paylist .pr{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)}
+.paylist .pr:last-child{border-bottom:0}
 .me-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:12px;background:var(--surface2)}
 .me-bar b{font-weight:600}
 .names{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px}
@@ -235,12 +239,12 @@ const firebaseConfig = {
   appId: "1:677006429645:web:b6f37056ea081ebe364884"
 };
 const ROOT='bkc';
-const SEED={players:[{id:"haider",name:"Haider",active:true},{id:"fadil",name:"Fadil",active:true},{id:"ayman",name:"Ayman",active:true},{id:"amr",name:"Amr",active:true},{id:"zuhair",name:"Zuhair",active:true},{id:"abdulrakib",name:"Abdulrakib",active:true},{id:"mostafa",name:"Mostafa",active:true},{id:"ahmed-hussain",name:"Ahmed Hussain",active:true},{id:"ahmed-abdullah",name:"Ahmed Abdullah",active:true},{id:"ahmed-mash",name:"Ahmed Mash",active:true},{id:"majed",name:"Majed",active:true},{id:"muneer",name:"Muneer",active:true},{id:"munned",name:"Munned",active:true},{id:"khalid",name:"Khalid",active:true},{id:"atef",name:"Atef",active:true}],settings:{target:6,pointsTo:11,minutes:120}};
+const SEED={players:[{id:"haider",name:"Haider",active:true},{id:"fadil",name:"Fadil",active:true},{id:"ayman",name:"Ayman",active:true},{id:"amr",name:"Amr",active:true},{id:"zuhair",name:"Zuhair",active:true},{id:"abdulrakib",name:"Abdulrakib",active:true},{id:"mostafa",name:"Mostafa",active:true},{id:"ahmed-hussain",name:"Ahmed Hussain",active:true},{id:"ahmed-abdullah",name:"Ahmed Abdullah",active:true},{id:"ahmed-mash",name:"Ahmed Mash",active:true},{id:"majed",name:"Majed",active:true},{id:"muneer",name:"Muneer",active:true},{id:"munned",name:"Munned",active:true},{id:"khalid",name:"Khalid",active:true},{id:"atef",name:"Atef",active:true}],settings:{target:6,pointsTo:11,minutes:120,fee:0,payEmail:"aymanelhefnawi@gmail.com",payBy:"12:00",finalAt:"08:00",lateHours:8,promoteHours:2,cutoffHours:2}};
 
 /* ---------- state ---------- */
 const $=s=>document.querySelector(s);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let S={players:[],settings:Object.assign({},SEED.settings),sessions:{},events:{},claims:{}};
+let S={players:[],settings:Object.assign({},SEED.settings),sessions:{},events:{},claims:{},credits:{}};
 let mode='pending';   // 'pending' | 'live' | 'offline'
 let db=null, rootRef=null;
 const ui={tab:'play',setup:null,preview:null,editing:null,confirm:null,ratingsView:'rating',eventId:null,eventForm:null,manual:false,pickMe:false,addMode:false,pin:null,pinErr:false,profile:null,img:null,imgSid:null,imgTitle:'',openSid:null,suggest:null,sid:null,newSession:false};
@@ -279,9 +283,103 @@ function lastPlayedBefore(date){ // players from the most recent game day before
   const set=new Set(); ss.filter(s=>s.date===d).forEach(s=>(s.playerIds||[]).forEach(p=>set.add(p)));
   return {date:d,set};
 }
-const regList=e=>{ const r=regRaw(e); if(!(e.max>0)||!rotationFor(e)) return r;
-  const lp=lastPlayedBefore(e.date); if(!lp) return r;
-  const pri=p=>!lp.set.has(p)&&isActive(p); return r.filter(pri).concat(r.filter(p=>!pri(p))); };
+const regList=e=>{ const r=regRaw(e);
+  if(!(e.max>0)||!rotationFor(e)) return lockPaid(e,r);
+  if(e.date>=MIX_FROM) return mixRank(e,r);
+  const lp=lastPlayedBefore(e.date); if(!lp) return lockPaid(e,r);
+  const pri=p=>!lp.set.has(p)&&isActive(p); return lockPaid(e,r.filter(pri).concat(r.filter(p=>!pri(p)))); };
+/* ---------- Fair mix (from MIX_FROM on) ----------
+   1) anyone who was on the list but didn't get to play on BOTH of the last two game days is guaranteed a spot
+   2) then fewest game days played in the last 14 days
+   3) ties: the player who has shared the fewest recent game days with those already in (this mixes the groups)
+   4) then whoever waited last time, then sign-up time. Paid spots are never bumped. */
+const MIX_FROM='2026-12-02';
+let MIXW=1.5; // how strongly 'new faces' competes with 'played least' (the twice-in-a-row guarantee always wins)
+const addDays=(iso,n)=>{ const [y,m,d]=iso.split('-').map(Number); const t=new Date(y,m-1,d+n); return t.getFullYear()+'-'+String(t.getMonth()+1).padStart(2,'0')+'-'+String(t.getDate()).padStart(2,'0'); };
+function gameDays(before,days){ // [{date,set}] most recent first, for game days in the window before `before`
+  const from=days?addDays(before,-days):'0000';
+  const by={}; sortedSessions().filter(s=>s.date<before&&s.date>=from&&gamesOf(s).some(g=>g.done&&!g.void)).forEach(s=>{ (by[s.date]||(by[s.date]=new Set())); (s.playerIds||[]).forEach(p=>by[s.date].add(p)); });
+  return Object.keys(by).sort().reverse().map(d=>({date:d,set:by[d]}));
+}
+function waitStreak(pid,before){ // consecutive recent game days this player was registered for but did not play
+  const days=gameDays(before,0).slice(0,3); let n=0;
+  for(const d of days){ const regd=Object.values(S.events||{}).some(ev=>ev.date===d.date&&(ev.regs||{})[pid]); if(regd&&!d.set.has(pid)) n++; else break; }
+  return n;
+}
+function mixRank(e,r,hypo){
+  const days=gameDays(e.date,14), at=p=>{ const x=(e.regs||{})[p]; return x&&x.at?x.at:Infinity; };
+  const info={}; r.forEach(p=>{ info[p]={g:days.filter(d=>d.set.has(p)).length,w:waitStreak(p,e.date),act:isActive(p)?0:1}; });
+  const shared=(p,q)=>days.filter(d=>d.set.has(p)&&d.set.has(q)).length;
+  const locked=hypo?[]:r.filter(p=>isPaid(e,p)).sort((a,b)=>at(a)-at(b));
+  const out=locked.slice(), left=r.filter(p=>!locked.includes(p));
+  while(left.length){
+    let bi=0,bk=null;
+    left.forEach((p,i)=>{ const f=info[p], sh=out.length?out.reduce((s,q)=>s+shared(p,q),0)/out.length:0;
+      const k=[f.act,f.w>=2?0:1,Math.round((f.g+MIXW*sh)*1000),-f.w,at(p),p];
+      if(!bk||cmpKey(k,bk)<0){ bk=k; bi=i; } });
+    out.push(left.splice(bi,1)[0]);
+  }
+  return out;
+}
+const cmpKey=(a,b)=>{ for(let i=0;i<a.length;i++){ if(a[i]<b[i]) return -1; if(a[i]>b[i]) return 1; } return 0; };
+function lockPaid(e,r){ if(!(e.max>0)||!payOn(e)) return r; const L=r.filter(p=>isPaid(e,p)); return L.concat(r.filter(p=>!L.includes(p))); }
+const mixOn=e=>!!e&&e.max>0&&rotationFor(e)&&e.date>=MIX_FROM;
+
+/* ---------- Payments ---------- */
+const payOn=e=>!!e&&Number(e.fee)>0;
+const regOf=(e,p)=>(e.regs||{})[p]||null;
+const payOf=(e,p)=>{ const r=regOf(e,p); return r&&r.pay||null; }; // null | 'sent' | 'ok'
+const isPaid=(e,p)=>!!payOf(e,p);
+const P=()=>({email:S.settings.payEmail||'', payBy:S.settings.payBy||'12:00', finalAt:S.settings.finalAt||'08:00', lateH:Number(S.settings.lateHours)||8, promoteH:Number(S.settings.promoteHours)||2, cutoffH:Number(S.settings.cutoffHours)||2});
+const at$=(iso,t)=>{ const [y,m,d]=iso.split('-').map(Number); const [hh,mm]=(t||'00:00').split(':').map(Number); return new Date(y,m-1,d,hh||0,mm||0).getTime(); };
+const startOf=e=>at$(e.date,e.time||'18:00');
+const money=n=>'$'+Number(n).toFixed(2).replace(/\.00$/,'');
+const isFinal=e=>!!e.final||Date.now()>=at$(e.date,P().finalAt);
+const playingOf=e=>{ const r=regList(e), cap=e.max>0?e.max:0; return cap?r.slice(0,cap):r; };
+function paySafe(e,p){ // can this player pay (and lock the spot) now?
+  if(!(e.max>0)) return true; const pl=playingOf(e); if(!pl.includes(p)) return false;
+  if(!mixOn(e)||isFinal(e)) return true;
+  // still safe if every other active player signed up now?
+  const all=new Set(regRaw(e)); S.players.filter(x=>x.active!==false).forEach(x=>all.add(x.id));
+  const locked=regRaw(e).filter(q=>isPaid(e,q));
+  const h=locked.concat(mixRank(e,[...all].filter(q=>!locked.includes(q)),true));
+  return h.slice(0,e.max).includes(p);
+}
+function payDeadline(e,p){
+  const r=regOf(e,p)||{}, st=startOf(e), cut=st-P().cutoffH*3600e3; let dl=at$(e.date,P().payBy);
+  if(r.promotedAt){ if(r.promotedAt>=cut) return st; // moved up very late: pay before playing
+    dl=Math.max(dl,Math.min(r.promotedAt+P().promoteH*3600e3,cut)); }
+  return Math.min(dl,st);
+}
+const fmtClock=ms=>new Date(ms).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})+(new Date(ms).toDateString()===new Date().toDateString()?'':' '+new Date(ms).toLocaleDateString(undefined,{weekday:'short'}));
+const overdue=(e,p)=>!isPaid(e,p)&&Date.now()>payDeadline(e,p);
+const creditsOf=p=>Math.max(0,Number((S.credits||{})[p])||0);
+const addCredit=(p,d)=>rootRef.child('credits/'+p).transaction(v=>Math.max(0,(Number(v)||0)+d)).catch(err=>{console.error(err);toast('Could not save credit');});
+const payIcon=(e,p)=>{ const s=payOf(e,p); return s==='ok'?'✅':s==='sent'?'💰':overdue(e,p)?'🔴':'⏳'; };
+/* Remove a player from an event, mark anyone who moves up, and handle the credit rule. */
+function cancelReg(e,pid,byOrg){
+  const before=new Set(playingOf(e)), pay=payOf(e,pid), wasIn=before.has(pid);
+  const e2=Object.assign({},e,{regs:Object.assign({},e.regs)}); delete e2.regs[pid];
+  const after=playingOf(e2), up=after.filter(p=>!before.has(p));
+  const upd={['regs/'+pid]:null}; const now=Date.now();
+  up.forEach(p=>{ upd['regs/'+p+'/promotedAt']=now; });
+  let msg='Removed from the list';
+  if(payOn(e)&&wasIn&&pay){
+    const early=now<=startOf(e)-P().lateH*3600e3;
+    const c={at:now,early,pay,by:up[0]||null,credited:false,byOrg:!!byOrg};
+    if(early&&pay==='ok'){ c.credited=true; addCredit(pid,1); msg='Cancelled — your payment is a credit for your next game'; }
+    else if(early) msg='Cancelled — your credit is added once the organizer confirms your payment';
+    else msg=up[0]?'Cancelled — credit added if '+first(up[0])+' takes your spot':'Cancelled — less than '+P().lateH+'h before, no credit';
+    upd['cxl/'+pid]=c;
+  }
+  patch('events/'+e.id,upd); toast(msg);
+}
+/* Organizer confirms a payment; a late canceller whose spot this fills gets their credit. */
+function confirmPay(e,pid,ok){
+  const upd={['regs/'+pid+'/pay']:ok?'ok':null,['regs/'+pid+'/payAt']:ok?Date.now():null};
+  if(ok){ const c=Object.entries(e.cxl||{}).find(([q,c])=>c&&!c.credited&&!c.early&&c.by===pid); if(c){ upd['cxl/'+c[0]+'/credited']=true; addCredit(c[0],1); } }
+  patch('events/'+e.id,upd);
+}
 const eventUrl=e=>location.origin+location.pathname+'#event='+e.id;
 let DEVICE=null; try{ DEVICE=localStorage.getItem('bkc-device'); if(!DEVICE){ DEVICE='d'+Math.random().toString(36).slice(2,10)+Date.now().toString(36); localStorage.setItem('bkc-device',DEVICE); } }catch(e){ DEVICE='tmp'; }
 const claimDevices=pid=>{ const c=(S.claims||{})[pid]; if(!c) return []; if(typeof c==='string') return [c]; if(c&&typeof c==='object') return Object.keys(c.devices||{}); return []; };
@@ -325,7 +423,7 @@ function normalize(raw){
   });
   const events={};
   Object.entries(raw.events||{}).forEach(([id,e])=>{ if(e){ events[id]=Object.assign({},e,{id,regs:e.regs||{}}); } });
-  return {players,settings:Object.assign({},SEED.settings,raw.settings||{}),sessions,events,claims:raw.claims||{}};
+  return {players,settings:Object.assign({},SEED.settings,raw.settings||{}),sessions,events,claims:raw.claims||{},credits:raw.credits||{}};
 }
 function write(path,value){ // set
   return rootRef.child(path).set(value).catch(err=>{console.error(err);toast('Could not save — check your connection');});
@@ -361,16 +459,28 @@ function startSync(){
 }
 
 /* ---------- schedule generator ---------- */
+/* Partner memory: games played together in the last 3 sessions count a little against pairing them again,
+   and team ratings are kept close. Equal games for everyone always comes first. */
+function histPart(ids){
+  const idx=Object.fromEntries(ids.map((p,i)=>[p,i])), m=ids.map(()=>new Array(ids.length).fill(0));
+  const today=todayISO(); const ss=sortedSessions().filter(s=>s.date<today||s.status==='closed').slice(-3).reverse();
+  ss.forEach((s,k)=>{ const w=0.5/(k+1); gamesOf(s).filter(g=>g.done&&!g.void).forEach(g=>[g.a,g.b].forEach(t=>{ if(t.length===2){ const x=idx[t[0]],y=idx[t[1]]; if(x!=null&&y!=null){ m[x][y]+=w; m[y][x]+=w; } } })); });
+  return m;
+}
+function ratingArr(ids){ let R={}; try{ R=computeRatings().R; }catch(e){} return ids.map(p=>R[p]||START); }
+const BAL=1/120; // one repeat partner ~ a 360-point rating gap between teams
+
 // ids: present players; total: games to create; prior: games already played this session (for regenerate); startN: first game number
 function generateSchedule(ids,total,prior,startN){
   prior=prior||[]; startN=startN||1;
   const n=ids.length; if(n<4||total<=0) return [];
   const idx=Object.fromEntries(ids.map((p,i)=>[p,i]));
+  const seed=histPart(ids), rt=ratingArr(ids);
   let best=null,bestScore=Infinity;
   const t0=performance.now();
   for(let it=0; it<800 && (it<40 || performance.now()-t0<450); it++){
     const gp=new Array(n).fill(0),last=new Array(n).fill(-99),streak=new Array(n).fill(0),maxStreak=new Array(n).fill(0);
-    const part=ids.map(()=>new Array(n).fill(0)),opp=ids.map(()=>new Array(n).fill(0));
+    const part=seed.map(r=>r.slice()),opp=ids.map(()=>new Array(n).fill(0));
     const apply=(a,b,G)=>{
       const all=a.concat(b);
       all.forEach(p=>{gp[p]++;streak[p]=(last[p]===G-1)?streak[p]+1:1;maxStreak[p]=Math.max(maxStreak[p],streak[p]);last[p]=G;});
@@ -387,7 +497,7 @@ function generateSchedule(ids,total,prior,startN){
       const splits=[[[p,q],[r,s]],[[p,r],[q,s]],[[p,s],[q,r]]];
       let bs=null,bv=Infinity;
       splits.forEach(([a,b])=>{
-        const v=3*(part[a[0]][a[1]]+part[b[0]][b[1]])+(opp[a[0]][b[0]]+opp[a[0]][b[1]]+opp[a[1]][b[0]]+opp[a[1]][b[1]])+Math.random();
+        const v=3*(part[a[0]][a[1]]+part[b[0]][b[1]])+(opp[a[0]][b[0]]+opp[a[0]][b[1]]+opp[a[1]][b[0]]+opp[a[1]][b[1]])+BAL*Math.abs(rt[a[0]]+rt[a[1]]-rt[b[0]]-rt[b[1]])+Math.random();
         if(v<bv){bv=v;bs=[a,b];}
       });
       games.push(bs); apply(bs[0],bs[1],G);
@@ -443,16 +553,17 @@ function generateRounds(ids,courts,rounds,prior,startN,startR){
   const groupings=pairings([...Array(2*C).keys()]);            // ways to put 2C teams onto C courts
   const teamSets=C===2?pairings([...Array(8).keys()]):null;      // all 105 ways to split 8 players into teams
   const priorRounds=[]; { const by={}; prior.forEach((g,k)=>{ const key=g.r!=null?'r'+g.r:'g'+k; if(!by[key]){ by[key]=[]; priorRounds.push(by[key]); } by[key].push([g.a.map(p=>idx[p]).filter(x=>x!==undefined),g.b.map(p=>idx[p]).filter(x=>x!==undefined)]); }); }
+  const seed=histPart(ids), rt=ratingArr(ids);
   let best=null,bestScore=Infinity; const t0=performance.now();
   for(let it=0; it<400 && (it<12 || performance.now()-t0<450); it++){
     const gp=new Array(n).fill(0),sat=new Array(n).fill(0),lastSat=new Array(n).fill(-99);
-    const part=ids.map(()=>new Array(n).fill(0)),opp=ids.map(()=>new Array(n).fill(0));
+    const part=seed.map(r=>r.slice()),opp=ids.map(()=>new Array(n).fill(0));
     let R=0;
     const play=games=>{ const on=new Set();
       games.forEach(([a,b])=>{ a.concat(b).forEach(p=>{gp[p]++;on.add(p);}); [a,b].forEach(t=>{ if(t.length===2){part[t[0]][t[1]]++;part[t[1]][t[0]]++;} }); a.forEach(x=>b.forEach(y=>{opp[x][y]++;opp[y][x]++;})); });
       for(let i=0;i<n;i++) if(!on.has(i)){ sat[i]++; lastSat[i]=R; } R++; };
     priorRounds.forEach(play);
-    const oppCost=(a,b)=>opp[a[0]][b[0]]+opp[a[0]][b[1]]+opp[a[1]][b[0]]+opp[a[1]][b[1]];
+    const oppCost=(a,b)=>opp[a[0]][b[0]]+opp[a[0]][b[1]]+opp[a[1]][b[0]]+opp[a[1]][b[1]]+BAL*Math.abs(rt[a[0]]+rt[a[1]]-rt[b[0]]-rt[b[1]]);
     const toCourts=teams=>{ let bg=null,bv=Infinity; groupings.forEach(gr=>{ const v=gr.reduce((s,[x,y])=>s+oppCost(teams[x],teams[y]),0)+Math.random()*0.5; if(v<bv){bv=v;bg=gr;} }); return bg.map(([x,y])=>[teams[x],teams[y]]); };
     const perm=shuffleArr([...Array(n).keys()]);
     const out=[];
@@ -895,11 +1006,15 @@ function eventCard(e,o){
   h+='<div style="margin-top:14px">';
   if(regs.length){
     const rm=p=>(isAdmin()&&!closed?' <button class="sm ghost" style="padding:0 4px;border:0;line-height:1;color:inherit" data-act="reg-out" data-eid="'+e.id+'" data-pid="'+p+'" aria-label="Remove">✕</button>':'');
-    const lp=(cap&&rotationFor(e))?lastPlayedBefore(e.date):null, pr=p=>(lp&&!lp.set.has(p)&&isActive(p)?'<i title="Sat out last game day — priority">★</i>':'');
-    h+='<div class="regs">'+playing.map((p,i)=>'<span class="r'+(p===ME?' me':'')+'">'+pr(p)+esc(nameOf(p))+rm(p)+'</span>').join('')
+    const mx=mixOn(e), lp=(cap&&rotationFor(e)&&!mx)?lastPlayedBefore(e.date):null;
+    const pr=p=>mx?(waitStreak(p,e.date)>=1&&isActive(p)?'<i title="Waited last time — priority">★</i>':''):(lp&&!lp.set.has(p)&&isActive(p)?'<i title="Sat out last game day — priority">★</i>':'');
+    const pi=p=>payOn(e)?'<i title="'+({'✅':'Paid','💰':'Says paid — waiting for confirmation','🔴':'Not paid in time','⏳':'Not paid yet'})[payIcon(e,p)]+'">'+payIcon(e,p)+'</i>':'';
+    h+='<div class="regs">'+playing.map((p,i)=>'<span class="r'+(p===ME?' me':'')+'">'+pi(p)+pr(p)+esc(nameOf(p))+rm(p)+'</span>').join('')
       +wait.map((p,i)=>'<span class="r wait'+(p===ME?' me':'')+'"><i>W'+(i+1)+'</i>'+esc(nameOf(p))+rm(p)+'</span>').join('')+'</div>';
-    if(wait.length) h+='<p class="small muted" style="margin:8px 0 0">'+wait.length+' on the waitlist — they move up automatically if someone drops out.</p>';
+    if(wait.length) h+='<p class="small muted" style="margin:8px 0 0">'+wait.length+' on the waitlist — they move up automatically if someone drops out'+(payOn(e)?', and get '+P().promoteH+' hours to pay':'')+'.</p>';
     if(lp) h+='<p class="small muted" style="margin:6px 0 0">Fair rotation: ★ = sat out the last game ('+fmtDate(lp.date)+') and gets first claim on the '+cap+' spots. Anyone who played then fills the remaining spots in sign-up order.</p>';
+    if(mx) h+='<p class="small muted" style="margin:6px 0 0">Fair mix: spots go first to anyone who missed out twice in a row, then to whoever played least in the last 2 weeks. Ties go to the player who has shared the fewest recent days with those already in, so the groups keep mixing. ★ = waited last time.'+(isFinal(e)?' <b>List is final.</b>':'')+'</p>';
+    if(payOn(e)) h+='<p class="small muted" style="margin:6px 0 0">✅ paid · 💰 sent, waiting for confirmation · ⏳ not paid yet'+(playing.some(p=>overdue(e,p))?' · 🔴 not paid in time':'')+'</p>';
   }else h+='<p class="muted" style="margin:0">Nobody registered yet. Be the first.</p>';
   h+='</div>';
   // registration controls
@@ -909,9 +1024,10 @@ function eventCard(e,o){
       h+='<div class="me-bar"><span>You are <b>'+esc(nameOf(ME))+'</b></span><span class="row" style="gap:4px">'+(isAdmin()?'<button class="sm ghost" data-act="add-mode" data-eid="'+e.id+'">Add others</button>':'')+'<button class="sm ghost" data-act="pick-me">Not you?</button></span></div>';
       if(meIn&&!canUnreg(e.id,ME)) h+='<p class="small muted" style="margin:0">You are registered (from another phone). To cancel, ask the organizer to remove you.</p>';
       else if(!meIn&&!isActive(ME)&&!isAdmin()) h+='<p class="small muted" style="margin:0">'+esc(first(ME))+' is marked inactive. Ask the organizer to add you.</p>';
-      else h+='<div class="actions">'+(meIn
-        ?'<button class="grow" data-act="reg-out" data-eid="'+e.id+'" data-pid="'+ME+'">I can\'t make it</button>'
-        :'<button class="accent grow" data-act="reg-in" data-eid="'+e.id+'" data-pid="'+ME+'">I\'m in</button>')+'</div>';
+      else{ if(meIn&&payOn(e)) h+=payBox(e,ME,playing,wait);
+        h+=(ui.confirm==='cxl:'+e.id&&meIn)?cancelConfirm(e,ME):'<div class="actions">'+(meIn
+        ?'<button class="grow" data-act="reg-out" data-self="1" data-eid="'+e.id+'" data-pid="'+ME+'">I can\'t make it</button>'
+        :'<button class="accent grow" data-act="reg-in" data-eid="'+e.id+'" data-pid="'+ME+'">I\'m in'+(payOn(e)?' · '+money(e.fee):'')+'</button>')+'</div>'; }
     }else{
       const adding=!!ui.addMode&&isAdmin();
       h+='<div class="row between"><div class="eyebrow">'+(adding?'Tap names to add them to the list':'Tap your name')+'</div><span class="row" style="gap:4px">'+((ui.pickMe&&!adding&&ME)?'<button class="sm ghost" data-act="forget-me">Just browsing</button>':'')+((ui.pickMe||adding)?'<button class="sm ghost" data-act="pick-done">Done</button>':'')+'</span></div><div class="names">'+S.players.filter(p=>p.active!==false).map(p=>{
@@ -936,6 +1052,27 @@ function eventCard(e,o){
   h+='</section>';
   return h;
 }
+function payBox(e,p,playing,wait){
+  const st=payOf(e,p), cr=creditsOf(p), x=P();
+  let h='<div class="paybox">';
+  if(wait.includes(p)) return h+'<b>Waitlist #'+(wait.indexOf(p)+1)+'</b><br><span class="small muted">No payment needed now. If a spot opens you\'ll move up and get '+x.promoteH+' hours to pay.</span></div>';
+  if(st==='ok') return h+'<b>✅ Paid — your spot is confirmed</b>'+((regOf(e,p)||{}).payVia==='credit'?' <span class="small muted">(used a credit)</span>':'')+'</div>';
+  if(st==='sent') return h+'<b>💰 Payment sent</b><br><span class="small muted">Your spot is held. The organizer will tick ✅ once it arrives.</span> <button class="sm ghost" data-act="pay-undo" data-eid="'+e.id+'" data-pid="'+p+'">Undo</button></div>';
+  if(!paySafe(e,p)) return h+'<b>⏳ Provisional spot</b><br><span class="small muted">Others with priority may still sign up. You can pay once your spot is safe, or when the list is final ('+fmtTime(x.finalAt)+' on game day).</span></div>';
+  const dl=payDeadline(e,p), r=regOf(e,p)||{};
+  h+='<b>Pay '+money(e.fee)+' to lock your spot</b>'+(overdue(e,p)?' <span class="late">— overdue</span>':'')+'<br><span class="small muted">'+(r.promotedAt?'You moved up from the waitlist. ':'')+'Pay by <b>'+fmtClock(dl)+'</b>.</span>';
+  if(x.email) h+='<div class="row" style="margin-top:8px;gap:6px;flex-wrap:wrap"><span class="small">e-Transfer to <b>'+esc(x.email)+'</b></span><button class="sm" data-act="copy-pay" data-eid="'+e.id+'">Copy email</button></div>';
+  h+='<div class="actions" style="margin-top:8px"><button class="accent grow" data-act="pay-sent" data-eid="'+e.id+'" data-pid="'+p+'">I\'ve paid</button>'
+    +(cr?'<button class="grow" data-act="pay-credit" data-eid="'+e.id+'" data-pid="'+p+'">Use a credit ('+cr+' left)</button>':'')+'</div>';
+  return h+'</div>';
+}
+function cancelConfirm(e,p){
+  const st=payOf(e,p), early=Date.now()<=startOf(e)-P().lateH*3600e3, inPlay=playingOf(e).includes(p);
+  let t='Take your name off the list?';
+  if(payOn(e)&&st&&inPlay) t=early?(st==='ok'?'Cancel for an urgent reason? Your payment becomes a credit for your next game.':'Cancel? Your credit is added once the organizer confirms your payment.')
+    :'It\'s less than '+P().lateH+' hours before the game. You get a credit only if someone from the waitlist takes your spot.';
+  return '<div class="paybox"><span class="small">'+t+'</span><div class="actions" style="margin-top:8px"><button class="danger grow" data-act="reg-out-yes" data-eid="'+e.id+'" data-pid="'+p+'">Yes, cancel</button><button class="ghost" data-act="cancel">Keep my spot</button></div></div>';
+}
 function inviteText(e){
   return 'BKC pickleball 🏓\n'+fmtDate(e.date)+(e.time?' at '+fmtTime(e.time):'')+(e.place?'\n'+e.place:'')+(e.note?'\n'+e.note:'')+(e.max>0?'\nSpots: '+e.max:'')+'\n\nRegister here (tap your name):\n'+eventUrl(e);
 }
@@ -948,7 +1085,8 @@ function eventForm(e){
     +'<label class="field">Time<input type="time" name="time" value="'+v('time')+'"></label></div>'
     +'<label class="field">Place<input type="text" name="place" placeholder="Court / venue" value="'+v('place')+'"></label>'
     +'<label class="field">Note (optional)<input type="text" name="note" placeholder="e.g. bring water, 2 hours" value="'+v('note')+'"></label>'
-    +'<label class="field" style="max-width:200px">Max players (0 = no limit)<input type="number" name="max" min="0" max="40" value="'+(v('max')||0)+'"></label>'
+    +'<div class="two"><label class="field">Max players (0 = no limit)<input type="number" name="max" min="0" max="40" value="'+(v('max')||0)+'"></label>'
+    +'<label class="field">Fee per player $ (0 = no payments)<input type="number" name="fee" min="0" max="100" step="0.5" value="'+(e?(e.fee!=null?esc(e.fee):0):(f.fee!=null?esc(f.fee):(S.settings.fee||0)))+'"></label></div>'
     +'<div class="actions"><button class="primary" type="submit">'+(e?'Save changes':'Create event')+'</button>'+(e?'<button class="ghost" type="button" data-act="edit-event-off">Cancel</button>':'')+'</div></form>';
 }
 function viewEvents(){
@@ -992,8 +1130,27 @@ function viewEvent(e){
       if(regs.length) h+='<p class="small muted" style="margin:10px 0 0">To remove someone who can\'t come, tap the ✕ next to their name above.</p>';
     }
     h+='</section>';
+    if(payOn(e)) h+=payPanel(e);
   }
   return h;
+}
+function payPanel(e){
+  const pl=playingOf(e), x=P(), done=pl.filter(p=>payOf(e,p)==='ok').length;
+  let h='<section class="card"><div class="row between"><div><div class="eyebrow">Organizer</div><h3>Payments · '+done+'/'+pl.length+' ✅</h3></div>'
+    +(mixOn(e)&&!isFinal(e)?'<button class="sm" data-act="finalize" data-eid="'+e.id+'">Make list final</button>':'')+'</div>';
+  h+='<p class="small muted" style="margin:4px 0 8px">Check your e-Transfers, then tap ✅. Pay by '+fmtTime(x.payBy)+' on game day; anyone moved up from the waitlist gets '+x.promoteH+' hours, up to '+x.cutoffH+' hours before the game (later than that: pay before playing).</p><div class="paylist">';
+  pl.forEach(p=>{ const st=payOf(e,p), r=regOf(e,p)||{};
+    const tag=r.promotedAt&&!st?'<a class="sm ghost" style="text-decoration:none;padding:4px 8px" href="https://wa.me/?text='+encodeURIComponent('@'+first(p)+' you\'re in for BKC '+fmtDate(e.date)+(e.time?' at '+fmtTime(e.time):'')+' 🏓 Please e-Transfer '+money(e.fee)+(x.email?' to '+x.email:'')+' by '+fmtClock(payDeadline(e,p))+' to keep your spot.')+'" target="_blank" rel="noopener">Tag on WhatsApp</a>':'';
+    h+='<div class="pr"><span>'+payIcon(e,p)+' <b>'+esc(nameOf(p))+'</b>'+(r.payVia==='credit'?' <span class="small muted">credit</span>':'')+(st?'':' <span class="small muted">by '+fmtClock(payDeadline(e,p))+'</span>')+'</span><span class="row" style="gap:4px">'+tag
+      +(st==='ok'?'<button class="sm ghost" data-act="pay-no" data-eid="'+e.id+'" data-pid="'+p+'">Undo</button>':'<button class="sm accent" data-act="pay-ok" data-eid="'+e.id+'" data-pid="'+p+'">✅</button>')
+      +(overdue(e,p)?'<button class="sm danger" data-act="reg-out" data-eid="'+e.id+'" data-pid="'+p+'">Remove</button>':'')+'</span></div>'; });
+  h+='</div>';
+  const cx=Object.entries(e.cxl||{}).filter(([,c])=>c);
+  if(cx.length){ h+='<h3 style="margin:14px 0 4px">Cancellations</h3><div class="paylist">';
+    cx.forEach(([q,c])=>{ h+='<div class="pr"><span><b>'+esc(nameOf(q))+'</b> <span class="small muted">'+(c.early?P().lateH+'h+ before':'late')+' · '+(c.pay==='ok'?'paid':'said paid')+(c.by?' · spot to '+esc(first(c.by)):'')+'</span></span><span class="row" style="gap:4px">'
+      +(c.credited?'<span class="small">credited ✓</span>':'<button class="sm" data-act="give-credit" data-eid="'+e.id+'" data-pid="'+q+'">Give credit</button>')+'</span></div>'; });
+    h+='</div><p class="small muted" style="margin:6px 0 0">Credits are given automatically when the rule is met. Use “Give credit” for anything else (e.g. after checking a payment).</p>'; }
+  return h+'</section>';
 }
 /* --- similar name suggestion --- */
 function viewSuggest(){
@@ -1180,11 +1337,29 @@ function viewPlayers(){
       +'<label class="field">Games to<input type="number" data-setting="pointsTo" value="'+(S.settings.pointsTo||11)+'" min="5" max="25"></label>'
       +'<label class="field">Session minutes<input type="number" data-setting="minutes" value="'+(S.settings.minutes||120)+'" min="30" max="300" step="15"></label>'
       +'<label class="field">Default games each<input type="number" data-setting="target" value="'+(S.settings.target||6)+'" min="3" max="12"></label></div>'
-      +'<label class="row" style="gap:8px;margin-top:12px;align-items:flex-start"><input type="checkbox" data-flag="rotation"'+(rotationOn()?' checked':'')+' style="margin-top:3px"><span><b>Fair rotation</b><br><span class="small muted">When an event has a player limit, those who sat out the last game day get the spots first; those who played go after them / to the waitlist.</span></span></label></section>';
+      +'<label class="row" style="gap:8px;margin-top:12px;align-items:flex-start"><input type="checkbox" data-flag="rotation"'+(rotationOn()?' checked':'')+' style="margin-top:3px"><span><b>Fair rotation + mixing</b><br><span class="small muted">When an event has a player limit: anyone who missed out twice in a row goes first, then whoever played least in the last 2 weeks; ties go to whoever shared the fewest recent days with those already in, so the groups mix.</span></span></label></section>'
+      +'<section class="card"><h3>Payments</h3><p class="small muted" style="margin:4px 0 10px">Players tap “I\'ve paid” after their e-Transfer; organizers tick ✅ on the event page.</p>'
+      +'<label class="field">e-Transfer email<input type="email" data-setting-str="payEmail" value="'+esc(S.settings.payEmail||'')+'"></label>'
+      +'<div class="row" style="gap:12px;margin-top:10px;align-items:end;flex-wrap:wrap">'
+      +'<label class="field">Default fee $<input type="number" data-setting="fee" value="'+(S.settings.fee||0)+'" min="0" max="100" step="0.5"></label>'
+      +'<label class="field">Pay by (game day)<input type="time" data-setting-str="payBy" value="'+esc(P().payBy)+'"></label>'
+      +'<label class="field">List final at<input type="time" data-setting-str="finalAt" value="'+esc(P().finalAt)+'"></label>'
+      +'<label class="field">Credit if cancelled (h before)<input type="number" data-setting="lateHours" value="'+P().lateH+'" min="1" max="72"></label>'
+      +'<label class="field">Hours to pay after moving up<input type="number" data-setting="promoteHours" value="'+P().promoteH+'" min="1" max="24"></label>'
+      +'<label class="field">Waitlist cut-off (h before game)<input type="number" data-setting="cutoffHours" value="'+P().cutoffH+'" min="1" max="12"></label></div></section>'
+      +creditsCard();
   }
   return h;
 }
 
+function creditsCard(){
+  const list=S.players.filter(p=>creditsOf(p.id)>0||p.active!==false);
+  let h='<section class="card"><h3>Credits</h3><p class="small muted" style="margin:4px 0 10px">1 credit = 1 paid game. Added automatically by the cancellation rule; adjust here if needed.</p><div class="paylist">';
+  list.filter(p=>creditsOf(p.id)>0).forEach(p=>{ h+='<div class="pr"><b>'+esc(p.name)+'</b><span class="row" style="gap:4px"><button class="sm ghost" data-act="credit-dn" data-pid="'+p.id+'">−</button><b class="num">'+creditsOf(p.id)+'</b><button class="sm ghost" data-act="credit-up" data-pid="'+p.id+'">+</button></span></div>'; });
+  if(!list.some(p=>creditsOf(p.id)>0)) h+='<p class="small muted" style="margin:0">Nobody has credits yet.</p>';
+  h+='</div><form class="row" data-form="credit" style="margin-top:10px"><select name="pid">'+S.players.filter(p=>p.active!==false).map(p=>'<option value="'+p.id+'">'+esc(p.name)+'</option>').join('')+'</select><button type="submit">+1 credit</button></form></section>';
+  return h;
+}
 /* ---------- events ---------- */
 document.addEventListener('click',e=>{
   const tab=e.target.closest('[data-tab]'); if(tab){ui.tab=tab.dataset.tab;ui.confirm=null;ui.addMode=false;ui.pickMe=false; if(ui.tab==='events'){ui.eventId=null;ui.eventForm=null; if(location.hash) history.replaceState(null,'',location.pathname+location.search);}try{sessionStorage.setItem('bkc-tab',ui.tab);}catch(x){};render();return;}
@@ -1202,7 +1377,8 @@ document.addEventListener('change',e=>{
   if(t.dataset.pick){ if(!ui.setup){ const cs=currentSession(); ui.setup={sel:cs?cs.playerIds.slice():[]}; } const list=ui.setup.sel; const i=list.indexOf(t.dataset.pick); if(t.checked&&i<0) list.push(t.dataset.pick); if(!t.checked&&i>=0) list.splice(i,1); ui.preview=null; render(); return; }
   if(t.dataset.rename!==undefined){ if(!isAdmin()) return; const p=byId()[t.dataset.rename]; const v=t.value.trim(); if(p&&v&&v!==p.name){ p.name=v; write('players',S.players); toast('Renamed'); } else render(); return; }
   if(t.dataset.flag){ if(!isAdmin()) return; patch('settings',{[t.dataset.flag]:!!t.checked}); toast('Saved'); return; }
-  if(t.dataset.setting){ if(!isAdmin()) return; const v=Number(t.value); if(v>0){ patch('settings',{[t.dataset.setting]:v}); toast('Saved'); } return; }
+  if(t.dataset.settingStr!==undefined){ if(!isAdmin()) return; patch('settings',{[t.dataset.settingStr]:t.value.trim()}); toast('Saved'); return; }
+  if(t.dataset.setting){ if(!isAdmin()) return; const v=Number(t.value); if(v>0||(t.dataset.setting==='fee'&&v===0)){ patch('settings',{[t.dataset.setting]:v}); toast('Saved'); } return; }
 });
 document.addEventListener('submit',e=>{
   const pf=e.target.closest('[data-form="pin"]');
@@ -1219,11 +1395,13 @@ document.addEventListener('submit',e=>{
     let id; if(existing){ id=existing.id; } else { id=slug(name); const base=id; let k=2; const ids=new Set(S.players.map(p=>p.id)); while(ids.has(id)) id=base+'-'+(k++);
       write('players',S.players.concat([{id,name,active:true}])); }
     if(ui.addMode&&isAdmin()){ patch('events/'+gf.dataset.eid+'/regs',{[id]:{at:Date.now(),by:'organizer'}}); toast('Added '+name); return; } if(lockedForMe(id)){ toast('That name is linked to another phone'); return; } if(!ownedByMe(id)) claimWrite(id); setMe(id); ui.pickMe=false; addMine(gf.dataset.eid,id); patch('events/'+gf.dataset.eid+'/regs',{[id]:{at:Date.now()}}); toast('You are in, '+name); return; }
+  const crf=e.target.closest('[data-form="credit"]');
+  if(crf){ e.preventDefault(); if(!isAdmin()) return; addCredit(crf.pid.value,1); toast('Credit added for '+first(crf.pid.value)); return; }
   const ef=e.target.closest('[data-form="event"]');
-  if(ef){ e.preventDefault(); if(!isAdmin()){ ui.pin={}; render(); return; } const date=ef.date.value, time=ef.time.value||'', place=ef.place.value.trim(), note=ef.note.value.trim(), max=Math.max(0,Number(ef.max.value)||0);
+  if(ef){ e.preventDefault(); if(!isAdmin()){ ui.pin={}; render(); return; } const date=ef.date.value, time=ef.time.value||'', place=ef.place.value.trim(), note=ef.note.value.trim(), max=Math.max(0,Number(ef.max.value)||0), fee=Math.max(0,Number(ef.fee&&ef.fee.value)||0);
     if(!date) return;
-    if(ef.dataset.eid){ patch('events/'+ef.dataset.eid,{date,time,place,note,max}); ui.eventForm=null; toast('Event updated'); }
-    else { const id=date+'-'+Math.random().toString(36).slice(2,6); write('events/'+id,{id,date,time,place,note,max,status:'open',createdAt:Date.now(),regs:{}}); ui.eventId=id; ui.tab='events'; location.hash='event='+id; toast('Event created — share it!'); }
+    if(ef.dataset.eid){ patch('events/'+ef.dataset.eid,{date,time,place,note,max,fee}); ui.eventForm=null; toast('Event updated'); }
+    else { const id=date+'-'+Math.random().toString(36).slice(2,6); write('events/'+id,{id,date,time,place,note,max,fee,status:'open',createdAt:Date.now(),regs:{}}); ui.eventId=id; ui.tab='events'; location.hash='event='+id; toast('Event created — share it!'); }
     return; }
   const f=e.target.closest('[data-form="add"]'); if(!f) return; e.preventDefault(); if(!isAdmin()) return;
   const name=f.name.value.trim(); if(!name) return;
@@ -1233,7 +1411,7 @@ document.addEventListener('submit',e=>{
 });
 document.addEventListener('keydown',e=>{ if(e.key==='Escape'&&(ui.editing||ui.pin||ui.profile||ui.img)){ui.editing=null;ui.pin=null;ui.profile=null;ui.img=null;render();} });
 
-const ADMIN_ACTS=new Set(['unlink','link-here','gen','start','finish','finish-yes','regen','regen-yes','edit-players','players-yes','add-game','reopen','del','del-yes','manual','go-new-event','from-event','edit-event','close-event','reopen-event','del-event','del-event-yes','toggle','new-session']);
+const ADMIN_ACTS=new Set(['pay-ok','pay-no','give-credit','credit-up','credit-dn','finalize','unlink','link-here','gen','start','finish','finish-yes','regen','regen-yes','edit-players','players-yes','add-game','reopen','del','del-yes','manual','go-new-event','from-event','edit-event','close-event','reopen-event','del-event','del-event-yes','toggle','new-session']);
 function handle(act,btn){
   const s=currentSession();
   if(act==='unlock'){ ui.pin={}; ui.pinErr=false; render(); return; }
@@ -1316,7 +1494,20 @@ function handle(act,btn){
       if(!(e.regs||{})[pid]){ addMine(e.id,pid); patch('events/'+e.id+'/regs',{[pid]:{at:Date.now()}}); toast('You are in, '+first(pid)); } else render(); break; }
     case 'unlink': patch('claims',{[btn.dataset.pid]:null}); toast('Phone unlinked — they can claim the name again'); break;
     case 'reg-in': if(!isActive(btn.dataset.pid)&&!isAdmin()){ toast(first(btn.dataset.pid)+' is inactive — ask the organizer'); return; } if(lockedForMe(btn.dataset.pid)&&!isAdmin()){ setMe(null); ui.pickMe=true; render(); toast('This name is now linked to another phone'); return; } if(!ownedByMe(btn.dataset.pid)) claimWrite(btn.dataset.pid); addMine(btn.dataset.eid,btn.dataset.pid); patch('events/'+btn.dataset.eid+'/regs',{[btn.dataset.pid]:{at:Date.now()}}); toast('You are in'); break;
-    case 'reg-out': if(!canUnreg(btn.dataset.eid,btn.dataset.pid)){ toast('Only the organizer can remove others'); return; } patch('events/'+btn.dataset.eid+'/regs',{[btn.dataset.pid]:null}); toast('Removed from the list'); break;
+    case 'reg-out': { const e=S.events[btn.dataset.eid], pid=btn.dataset.pid; if(!e) return; if(!canUnreg(e.id,pid)){ toast('Only the organizer can remove others'); return; }
+      if(btn.dataset.self){ ui.confirm='cxl:'+e.id; render(); return; }
+      cancelReg(e,pid,pid!==ME); break; }
+    case 'reg-out-yes': { const e=S.events[btn.dataset.eid]; if(!e) return; ui.confirm=null; cancelReg(e,btn.dataset.pid,false); break; }
+    case 'copy-pay': { const em=P().email; if(navigator.clipboard&&navigator.clipboard.writeText) navigator.clipboard.writeText(em).then(()=>toast('Email copied — send the e-Transfer from your bank app'),()=>toast(em)); else toast(em); break; }
+    case 'pay-sent': { const e=S.events[btn.dataset.eid], pid=btn.dataset.pid; if(!e) return; if(!paySafe(e,pid)&&!isAdmin()){ toast('Your spot is not safe yet'); return; } patch('events/'+e.id+'/regs/'+pid,{pay:'sent',payAt:Date.now(),payVia:'etransfer'}); toast('Thanks! Your spot is held'); break; }
+    case 'pay-undo': patch('events/'+btn.dataset.eid+'/regs/'+btn.dataset.pid,{pay:null,payAt:null,payVia:null}); toast('Payment mark removed'); break;
+    case 'pay-credit': { const e=S.events[btn.dataset.eid], pid=btn.dataset.pid; if(!e||creditsOf(pid)<1) return; if(!paySafe(e,pid)&&!isAdmin()){ toast('Your spot is not safe yet'); return; } addCredit(pid,-1); patch('events/'+e.id+'/regs/'+pid,{pay:'ok',payAt:Date.now(),payVia:'credit'}); toast('Credit used — you\'re confirmed'); break; }
+    case 'pay-ok': { const e=S.events[btn.dataset.eid]; if(!e) return; confirmPay(e,btn.dataset.pid,true); toast('✅ '+first(btn.dataset.pid)+' paid'); break; }
+    case 'pay-no': { const e=S.events[btn.dataset.eid]; if(!e) return; confirmPay(e,btn.dataset.pid,false); toast('Payment unmarked'); break; }
+    case 'give-credit': { const e=S.events[btn.dataset.eid]; if(!e) return; addCredit(btn.dataset.pid,1); patch('events/'+e.id+'/cxl/'+btn.dataset.pid,{credited:true}); toast('Credit given to '+first(btn.dataset.pid)); break; }
+    case 'credit-up': addCredit(btn.dataset.pid,1); break;
+    case 'credit-dn': addCredit(btn.dataset.pid,-1); break;
+    case 'finalize': patch('events/'+btn.dataset.eid,{final:true}); toast('List is final — everyone in can pay now'); break;
     case 'copy-next': { const txt=nextGameText(btn.dataset.date);
       if(navigator.clipboard&&navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(()=>toast('Copied'),()=>toast('Could not copy — use Share on WhatsApp'));
       else toast('Copy not supported here — use Share on WhatsApp'); break; }
